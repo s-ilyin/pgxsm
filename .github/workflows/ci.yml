@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      coverage_min_total:
+        description: "Минимальное общее покрытие кода в % (переменная репозитория)"
+        required: false
+        default: ""
+        type: string
+      coverage_min_diff:
+        description: "Минимальное покрытие изменённых кода в % (переменная репозитория)"
+        required: false
+        default: ""
+        type: string
+      coverage_base_ref:
+        description: "Базовая ссылка Git для расчёта покрытия изменений при ручном запуске (например, origin/master)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.14.0
+
+  unit:
+    name: unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Unit tests
+        run: go test -count=1 ./...
+
+      - name: Unit tests with race detector
+        run: go test -count=1 -race ./...
+
+      - name: Check production dependencies
+        run: |
+          if go list -deps . | grep -E 'github\.com/stretchr/testify|github\.com/vektra/mockery'; then
+            echo "Production package must not depend on test-only packages"
+            exit 1
+          fi
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Unit tests with coverage
+        run: |
+          go test -count=1 -covermode=atomic \
+            -coverpkg=github.com/s-ilyin/pgxsm \
+            -coverprofile=coverage.out .
+
+      - name: Check coverage
+        env:
+          COVERAGE_MIN_TOTAL: ${{ github.event.inputs.coverage_min_total || vars.COVERAGE_MIN_TOTAL || '90' }}
+          COVERAGE_MIN_DIFF: ${{ github.event.inputs.coverage_min_diff || vars.COVERAGE_MIN_DIFF || '80' }}
+          COVERAGE_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.event.inputs.coverage_base_ref }}
+        run: python3 .github/scripts/check_coverage.py --profile coverage.out
