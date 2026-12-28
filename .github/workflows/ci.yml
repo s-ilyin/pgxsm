@@ -53,7 +53,9 @@ jobs:
           fi
 
       - name: Vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags=pgxsm_integration ./pgxsm_test/...
 
       - name: Lint
         uses: golangci/golangci-lint-action@v10.0.0
@@ -84,6 +86,24 @@ jobs:
             echo "Production package must not depend on test-only packages"
             exit 1
           fi
+
+  integration:
+    name: integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Prepare environment
+        run: cp .env.example .env
+
+      - name: Integration tests (2 shards)
+        run: make integration-test
 
   coverage:
     name: coverage
