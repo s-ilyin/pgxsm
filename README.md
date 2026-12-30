@@ -21,7 +21,7 @@
 - **Структурированные ошибки.** `ShardError`, `MultiShardError` с `Shards()`/`ShardsByName()`, `BatchResults.Err()`, а также `ErrorKind`, `ClassifyError`, `IsRetryable`, `SQLState`.
 - **Наблюдаемость.** `Observer` / `ObserverFunc` для операций клиента, шарда и транзакций; `WithPoolTracer` для SQL-трассировки pgx; `Ping`/`PingRole` и `Stats`/`StatsForRole`. Готовые адаптеры Prometheus и OpenTelemetry — в отдельных модулях `contrib/prometheus` и `contrib/otel`.
 - **Жизненный цикл.** Состояния `open → draining → closed`, идемпотентный `Shutdown(ctx)` с ожиданием in-flight операций, `State()` и `InFlight()`.
-- **Без внутренних retry.** Повторные попытки — ответственность вызывающей стороны.
+- **Без внутренних retry.** Повторные попытки — ответственность вызывающей стороны (см. [Retry-хелпер](#retry-хелпер)).
 - **Без кросс-шардовых операций.** Транзакции и запросы выполняются только в рамках одного шарда.
 
 ---
@@ -455,6 +455,138 @@ type MultiShardError struct {
 - `errors.Is`/`errors.As` работают по всем шардам и исходным ошибкам.
 - `BatchResults.Err()` и `ExecResult.Err()` возвращают `*MultiShardError`.
 - `ClassifyError(err)` возвращает консервативную категорию (`Permanent > Canceled > Ambiguous > Timeout > Unknown > Retryable`), `IsRetryable(err)` — `true` только для `ErrorKindRetryable`, `SQLState(err)` — SQLSTATE первой найденной ошибки PostgreSQL.
+
+### Retry-хелпер
+
+`pgxsm` не повторяет операции автоматически: библиотека только классифицирует ошибки
+и отдаёт пошардовые ошибки, а политика retry остаётся за приложением. Минимальный
+generic-хелпер для одной операции (с экспоненциальной задержкой и уважением к
+`ctx`) выглядит так:
+
+```go
+func WithRetry[T any](
+    ctx context.Context,
+    attempts int,
+    baseDelay time.Duration,
+    op func(context.Context) (T, error),
+) (T, error) {
+    var zero T
+    if attempts < 1 {
+        return zero, errors.New("retry: attempts must be >= 1")
+    }
+
+    var lastErr error
+    delay := baseDelay
+    for attempt := 1; attempt <= attempts; attempt++ {
+        value, err := op(ctx)
+        if err == nil {
+            return value, nil
+        }
+        lastErr = err
+
+        if attempt == attempts || !pgxsm.IsRetryable(err) {
+            return zero, lastErr
+        }
+
+        timer := time.NewTimer(delay)
+        select {
+        case <-ctx.Done():
+            timer.Stop()
+            return zero, errors.Join(lastErr, ctx.Err())
+        case <-timer.C:
+        }
+        delay *= 2
+    }
+
+    return zero, lastErr
+}
+```
+
+Пример для идемпотентного чтения в транзакции: при `serialization_failure`
+(`40001`) и `deadlock_detected` (`40P01`) повторяется **вся транзакция**, а не
+отдельный запрос:
+
+```go
+user, err := WithRetry(ctx, 5, 25*time.Millisecond, func(ctx context.Context) (User, error) {
+    shard, err := client.ResolveKey(userID)
+    if err != nil {
+        return User{}, err
+    }
+
+    var id, name string
+    err = shard.BeginTxFunc(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable}, func(tx pgx.Tx) error {
+        return tx.QueryRow(ctx,
+            `SELECT id, name FROM users WHERE id = $1`, userID,
+        ).Scan(&id, &name)
+    })
+    if err != nil {
+        return User{}, err
+    }
+    return User{ID: UserID(id), Name: name}, nil
+})
+```
+
+Для массовых операций учитывайте, что:
+
+- `IsRetryable(multiErr)` для `*MultiShardError` возвращает `true` только если
+  **все** упавшие шарды retryable; при смешанной ошибке он вернёт `false`;
+- для частичного повтора разбирайте `multiErr.Shards()` (или
+  `result.BatchResults` у `Exec`) и повторяйте только элементы, попавшие в
+  шарды с `pgxsm.IsRetryable(shardErr)`;
+- не повторяйте весь `Exec` целиком после частичного успеха: успешные шарды
+  уже применили изменения, и повтор может создать дубликаты.
+
+```go
+func retryableItems[T any](
+    client *pgxsm.Client,
+    multi *pgxsm.MultiShardError,
+    items []T,
+    prehasher func(T) []byte,
+) ([]T, error) {
+    failed := multi.Shards()
+    var retryItems []T
+    for _, item := range items {
+        shard, err := client.ShardForKey(prehasher(item))
+        if err != nil {
+            return nil, err
+        }
+        if shardErr, ok := failed[shard]; ok && pgxsm.IsRetryable(shardErr) {
+            retryItems = append(retryItems, item)
+        }
+    }
+    return retryItems, nil
+}
+
+result, err := pgxsm.Exec(ctx, client, items, prehasher, query)
+if err == nil {
+    return result, nil
+}
+
+var multi *pgxsm.MultiShardError
+if errors.As(err, &multi) {
+    retryItems, resolveErr := retryableItems(client, multi, items, prehasher)
+    if resolveErr != nil {
+        return result, resolveErr
+    }
+    // retryItems содержит только элементы шардов с retryable-ошибкой.
+    // Успешные шарды уже применены и в повтор не попадают.
+    // Передайте retryItems в следующий pgxsm.Exec и объедините результаты;
+    // частичные результаты текущего запуска доступны в result.BatchResults.
+    items = retryItems
+}
+```
+
+Важные ограничения:
+
+- `IsRetryable` возвращает `true` только для `ErrorKindRetryable`. Ошибки
+  `ErrorKindAmbiguous` (например, `40003` или обрыв соединения без гарантии
+  `SafeToRetry`) и `ErrorKindTimeout` по умолчанию не повторяются — повторяйте
+  их только для идемпотентных операций и с новым бюджетом времени в контексте;
+- для неидемпотентных изменений (`INSERT` без `ON CONFLICT` и т.п.) даже
+  retryable-ошибка может означать, что запрос уже был применён; добавляйте
+  идемпотентность или ключи идемпотентности на стороне приложения;
+- задержку в реальном приложении лучше дополнять jitter, чтобы избежать
+  синхронных повторов нескольких клиентов.
 
 ### Observer
 
