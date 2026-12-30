@@ -19,7 +19,7 @@
 - **Транзакции.** `Shard.Begin`/`BeginTx`/`BeginFunc`/`BeginTxFunc` и `Client.BeginShard*`/`BeginPrehasher*`; батчи можно выполнять в транзакции (`WithBatchTx`).
 - **Роли кластера.** `master`, `sync`, `async` через `WithRole` и отдельные DSN в `ShardSpec`.
 - **Структурированные ошибки.** `ShardError`, `MultiShardError` с `Shards()`/`ShardsByName()`, `BatchResults.Err()`, а также `ErrorKind`, `ClassifyError`, `IsRetryable`, `SQLState`.
-- **Наблюдаемость.** `Observer` / `ObserverFunc` для операций клиента, шарда и транзакций; `WithPoolTracer` для SQL-трассировки pgx; `Ping`/`PingRole` и `Stats`/`StatsForRole`.
+- **Наблюдаемость.** `Observer` / `ObserverFunc` для операций клиента, шарда и транзакций; `WithPoolTracer` для SQL-трассировки pgx; `Ping`/`PingRole` и `Stats`/`StatsForRole`. Готовые адаптеры Prometheus и OpenTelemetry — в отдельных модулях `contrib/prometheus` и `contrib/otel`.
 - **Жизненный цикл.** Состояния `open → draining → closed`, идемпотентный `Shutdown(ctx)` с ожиданием in-flight операций, `State()` и `InFlight()`.
 - **Без внутренних retry.** Повторные попытки — ответственность вызывающей стороны.
 - **Без кросс-шардовых операций.** Транзакции и запросы выполняются только в рамках одного шарда.
@@ -48,6 +48,13 @@ go get github.com/s-ilyin/pgxsm
 ```
 
 Требуется Go 1.25+ и `pgx/v5`.
+
+Адаптеры метрик подключаются отдельными модулями:
+
+```bash
+go get github.com/s-ilyin/pgxsm/contrib/prometheus
+go get github.com/s-ilyin/pgxsm/contrib/otel
+```
 
 ---
 
@@ -478,6 +485,86 @@ stats = client.StatsForRole(pgxsm.RoleSync)   // статистика конкр
 ```
 
 `Ping`/`PingRole` обходят все шарды, агрегируют ошибки в `*MultiShardError` и сообщают об операциях через Observer (`OpPing`).
+
+### Интеграции: Prometheus и OpenTelemetry
+
+Ядро `pgxsm` не зависит от Prometheus и OpenTelemetry. Есть отдельные адаптеры `contrib/prometheus` и `contrib/otel`, которые строятся поверх `Observer` и `StatsForRole`.
+
+#### Prometheus
+
+```go
+import (
+    "github.com/prometheus/client_golang/prometheus"
+    pgxsmprom "github.com/s-ilyin/pgxsm/contrib/prometheus"
+)
+
+reg := prometheus.NewRegistry()
+obs, err := pgxsmprom.NewObserver(reg,
+    pgxsmprom.WithSQLStateLabel(true), // опционально: метка sqlstate
+)
+if err != nil {
+    return err
+}
+
+client, err := pgxsm.New(ctx, cfg, pgxsm.WithObserver(obs))
+if err != nil {
+    return err
+}
+if err := pgxsmprom.RegisterPoolCollector(reg, client); err != nil {
+    return err
+}
+```
+
+Метрики операций:
+
+- `pgxsm_operations_total{operation, shard_id, shard_name, role, outcome}`;
+- `pgxsm_operation_errors_total{operation, shard_id, shard_name, role, error_kind[, sqlstate]}`;
+- `pgxsm_operation_duration_seconds{operation, shard_id, shard_name, role}`;
+- `pgxsm_operations_in_flight{operation, shard_id, shard_name, role}`;
+- `pgxsm_batch_size{operation, shard_id, shard_name, role}` (для `OpBatch`).
+
+Метрики пулов (`RegisterPoolCollector`):
+
+- `pgxsm_pool_connections{shard_id, shard_name, role, state}` (`state`: `total`, `idle`, `acquired`, `constructing`, `max`);
+- `pgxsm_pool_acquires_total`, `pgxsm_pool_acquire_duration_seconds_total`, `pgxsm_pool_empty_acquires_total`, `pgxsm_pool_canceled_acquires_total`, `pgxsm_pool_new_connections_total`, `pgxsm_pool_max_lifetime_destroyed_connections_total`, `pgxsm_pool_max_idle_destroyed_connections_total` — с метками `shard_id`, `shard_name`, `role`.
+
+Настройки: `WithNamespace` меняет префикс имён (по умолчанию `pgxsm`), `WithDurationBuckets`/`WithBatchSizeBuckets` — корзины гистограмм, `WithSQLStateLabel` — метку `sqlstate`. В метках нет SQL-текста, аргументов и текста ошибок: только ограниченные значения `operation`, `shard_id`, `shard_name`, `role`, `outcome`/`error_kind` и опционально `sqlstate`. Для `QueryRow` и `SendBatch` длительность включает время до `Scan`/`Close`.
+
+#### OpenTelemetry
+
+```go
+import (
+    otelpgxsm "github.com/s-ilyin/pgxsm/contrib/otel"
+    "go.opentelemetry.io/otel/trace"
+)
+
+obs, err := otelpgxsm.NewObserver(tracer, meter,
+    otelpgxsm.WithSpanKind(trace.SpanKindClient), // значение по умолчанию
+    otelpgxsm.WithSQLStateAttribute(true),        // опционально: атрибут sqlstate
+)
+if err != nil {
+    return err
+}
+
+client, err := pgxsm.New(ctx, cfg, pgxsm.WithObserver(obs))
+if err != nil {
+    return err
+}
+
+reg, err := otelpgxsm.RegisterPoolMetrics(meter, client)
+if err != nil {
+    return err
+}
+defer reg.Unregister()
+```
+
+`NewObserver` создаёт span `pgxsm.<operation>` с атрибутами `db.system.name=postgresql`, `db.operation.name`, `pgxsm.shard.id`, `pgxsm.shard.name`, `pgxsm.role` и `pgxsm.batch.size` (для `OpBatch`), а при ошибке записывает `RecordError` и статус `Error` с kind ошибки. Если передать `nil` вместо `tracer`/`meter`, используются глобальные провайдеры OpenTelemetry.
+
+Метрики операций: `pgxsm.operations`, `pgxsm.operation.errors`, `pgxsm.operation.duration` (гистограмма, unit `s`), `pgxsm.operations.in_flight` (up/down counter), `pgxsm.batch.size` (гистограмма, unit `{query}`).
+
+`RegisterPoolMetrics` регистрирует observable-метрики: `pgxsm.pool.connections` (gauge, атрибут `state`), `pgxsm.pool.acquires`, `pgxsm.pool.acquire.duration` (unit `s`), `pgxsm.pool.empty_acquires`, `pgxsm.pool.canceled_acquires`, `pgxsm.pool.new_connections`, `pgxsm.pool.max_lifetime_destroyed_connections`, `pgxsm.pool.max_idle_destroyed_connections`. Возвращённый `metric.Registration` позволяет снять регистрацию (`Unregister`).
+
+Атрибуты метрик: `db.system.name`, `db.operation.name`, `pgxsm.shard.id`, `pgxsm.shard.name`, `pgxsm.role`, а также `outcome`/`error_kind` и опционально `sqlstate`. Для пулов — `pgxsm.shard.id`, `pgxsm.shard.name`, `pgxsm.role`, для соединений дополнительно `state`.
 
 ---
 

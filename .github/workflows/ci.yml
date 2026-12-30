@@ -53,14 +53,19 @@ jobs:
           fi
 
       - name: Vet
-        run: |
-          go vet ./...
-          go vet -tags=pgxsm_integration ./pgxsm_test/...
+        run: make vet
 
       - name: Lint
         uses: golangci/golangci-lint-action@v10.0.0
         with:
           version: v2.14.0
+
+      - name: Lint contrib modules
+        run: |
+          for mod in contrib/prometheus contrib/otel; do
+            echo "golangci-lint $mod"
+            (cd "$mod" && golangci-lint run) || exit 1
+          done
 
   unit:
     name: unit tests
@@ -75,10 +80,10 @@ jobs:
           cache: true
 
       - name: Unit tests
-        run: go test -count=1 ./...
+        run: make test
 
       - name: Unit tests with race detector
-        run: go test -count=1 -race ./...
+        run: make test-race
 
       - name: Check production dependencies
         run: |

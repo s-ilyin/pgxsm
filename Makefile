@@ -15,6 +15,7 @@ COVERAGE_PROFILE ?= coverage.out
 COVERAGE_MIN_TOTAL ?= 90
 COVERAGE_MIN_DIFF ?= 80
 COVERAGE_BASE_REF ?=
+CONTRIB_MODULES := contrib/prometheus contrib/otel
 
 .PHONY: help
 help:
@@ -27,8 +28,9 @@ help:
 	@echo "  make mocks-install       - Установить mockery $(MOCKERY_VERSION)"
 	@echo "  make mocks               - Сгенерировать моки через mockery"
 	@echo "  make lint-install        - Установить golangci-lint $(GOLANGCI_LINT_VERSION)"
-	@echo "  make lint                - Запустить golangci-lint"
-	@echo "  make test                - Запустить юнит-тесты"
+	@echo "  make lint                - Запустить golangci-lint (ядро и contrib)"
+	@echo "  make vet                 - Запустить go vet (ядро, интеграционные тесты, contrib)"
+	@echo "  make test                - Запустить юнит-тесты (ядро и contrib)"
 	@echo "  make test-race           - Запустить юнит-тесты с race detector"
 	@echo "  make coverage            - Проверить покрытие юнит-тестами (COVERAGE_MIN_TOTAL, COVERAGE_MIN_DIFF, COVERAGE_BASE_REF)"
 	@echo "  make integration-test    - Запустить интеграционные тесты на локальном PostgreSQL"
@@ -74,14 +76,32 @@ lint-install:
 .PHONY: lint
 lint:
 	$(GOLANGCI_LINT) run
+	@for mod in $(CONTRIB_MODULES); do \
+		echo "golangci-lint $$mod"; \
+		(cd $$mod && $(GOLANGCI_LINT) run) || exit 1; \
+	done
+
+.PHONY: vet
+vet:
+	go vet ./...
+	go vet -tags=pgxsm_integration ./pgxsm_test/...
+	@for mod in $(CONTRIB_MODULES); do \
+		(cd $$mod && go vet ./...) || exit 1; \
+	done
 
 .PHONY: test
 test:
 	go test -count=1 ./...
+	@for mod in $(CONTRIB_MODULES); do \
+		(cd $$mod && go test -count=1 ./...) || exit 1; \
+	done
 
 .PHONY: test-race
 test-race:
 	go test -count=1 -race ./...
+	@for mod in $(CONTRIB_MODULES); do \
+		(cd $$mod && go test -count=1 -race ./...) || exit 1; \
+	done
 
 .PHONY: coverage
 coverage:
