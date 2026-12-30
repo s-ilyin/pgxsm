@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      coverage_min_total:
+        description: "Минимальное общее покрытие кода в % (переменная репозитория)"
+        required: false
+        default: ""
+        type: string
+      coverage_min_diff:
+        description: "Минимальное покрытие изменённых кода в % (переменная репозитория)"
+        required: false
+        default: ""
+        type: string
+      coverage_base_ref:
+        description: "Базовая ссылка Git для расчёта покрытия изменений при ручном запуске (например, origin/master)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following files are not gofmt-formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: make vet
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.14.0
+
+      - name: Lint contrib modules
+        run: |
+          for mod in contrib/prometheus contrib/otel; do
+            echo "golangci-lint $mod"
+            (cd "$mod" && golangci-lint run) || exit 1
+          done
+
+  unit:
+    name: unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Unit tests
+        run: make test
+
+      - name: Unit tests with race detector
+        run: make test-race
+
+      - name: Check production dependencies
+        run: |
+          if go list -deps . | grep -E 'github\.com/stretchr/testify|github\.com/vektra/mockery'; then
+            echo "Production package must not depend on test-only packages"
+            exit 1
+          fi
+
+  integration:
+    name: integration tests (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "16", "17", "18"]
+    services:
+      postgres-shard-1:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_DB: testdb
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d testdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      postgres-shard-2:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_DB: testdb
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d testdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGXSM_SHARD_1_DSN: postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable&options=-c%20synchronous_commit%3Doff
+      PGXSM_SHARD_2_DSN: postgres://postgres:postgres@localhost:5433/testdb?sslmode=disable&options=-c%20synchronous_commit%3Doff
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Integration tests
+        run: go test -tags=pgxsm_integration -count=1 -v ./pgxsm_test/
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Unit tests with coverage
+        run: |
+          go test -count=1 -covermode=atomic \
+            -coverpkg=github.com/s-ilyin/pgxsm \
+            -coverprofile=coverage.out .
+
+      - name: Check coverage
+        env:
+          COVERAGE_MIN_TOTAL: ${{ github.event.inputs.coverage_min_total || vars.COVERAGE_MIN_TOTAL || '90' }}
+          COVERAGE_MIN_DIFF: ${{ github.event.inputs.coverage_min_diff || vars.COVERAGE_MIN_DIFF || '80' }}
+          COVERAGE_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || github.event.inputs.coverage_base_ref }}
+        run: python3 .github/scripts/check_coverage.py --profile coverage.out

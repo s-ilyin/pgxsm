@@ -1,0 +1,26 @@
+all: false
+dir: "mocks"
+filename: "pgxsm_{{.InterfaceName | snakecase}}_mock.go"
+force-file-write: true
+formatter: goimports
+log-level: warn
+pkgname: mocks
+structname: "{{.InterfaceName}}Mock"
+inpackage: false
+recursive: true
+require-template-schema-exists: true
+template: testify
+template-schema: "{{.Template}}.schema.json"
+packages:
+  github.com/s-ilyin/pgxsm:
+    config:
+      all: true
+  github.com/jackc/pgx/v5:
+    config:
+      filename: "pgx_{{.InterfaceName | snakecase}}_mock.go"
+      structname: "Pgx{{.InterfaceName}}Mock"
+    interfaces:
+      Tx:
+      BatchResults:
+      Row:
+      Rows:
