@@ -93,9 +93,43 @@ jobs:
           fi
 
   integration:
-    name: integration tests
+    name: integration tests (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["15", "16", "17", "18"]
+    services:
+      postgres-shard-1:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_DB: testdb
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d testdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      postgres-shard-2:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_DB: testdb
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d testdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGXSM_SHARD_1_DSN: postgres://postgres:postgres@localhost:5432/testdb?sslmode=disable&options=-c%20synchronous_commit%3Doff
+      PGXSM_SHARD_2_DSN: postgres://postgres:postgres@localhost:5433/testdb?sslmode=disable&options=-c%20synchronous_commit%3Doff
     steps:
       - uses: actions/checkout@v4
 
@@ -104,11 +138,8 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Prepare environment
-        run: cp .env.example .env
-
-      - name: Integration tests (2 shards)
-        run: make integration-test
+      - name: Integration tests
+        run: go test -tags=pgxsm_integration -count=1 -v ./pgxsm_test/
 
   coverage:
     name: coverage

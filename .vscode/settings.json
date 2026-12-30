@@ -1,0 +1,7 @@
+{
+  "go.testEnvFile": "${workspaceFolder}/.env",
+  "go.testTags": "pgxsm_integration",
+  "gopls": {
+    "build.buildFlags": ["-tags=pgxsm_integration"]
+  }
+}
